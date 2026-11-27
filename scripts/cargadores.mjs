@@ -12,7 +12,9 @@ import { gzipSync, gunzipSync } from 'node:zlib';
 import { join } from 'node:path';
 import { TARJETA, RESERVABLE, APP, RFID, GRATIS, SIN_REGISTRO, CLIENTES, leerOsm, descargarOsm, clave, metros, vecinos, sumarEnchufes, marcaDe, aFila } from './comun.mjs';
 
-const URL_OFICIAL = 'https://infocar.dgt.es/datex2/v3/miterd/EnergyInfrastructureTablePublication/electrolineras.xml';
+// La DGT lo movió a nap.dgt.es (la dirección vieja de infocar da 502 desde el 22 oct 2026); se prueba también la vieja.
+const URLS_OFICIAL = ['https://nap.dgt.es/datex2/v3/miterd/EnergyInfrastructureTablePublication/electrolineras.xml',
+  'https://infocar.dgt.es/datex2/v3/miterd/EnergyInfrastructureTablePublication/electrolineras.xml'];
 const SALIDA = new URL('../datos/cargadores.json', import.meta.url);
 
 // Enchufes: letra corta en el archivo.
@@ -204,16 +206,18 @@ async function registroOficial() {
   const local = process.argv[2];
   if (local) { const xml = await readFile(local, 'utf8'); return { oficiales: leerOficial(xml), xml }; }
   const copia = process.env.OSM_CACHE ? join(process.env.OSM_CACHE, 'dgt.xml.gz') : null;
-  try {
-    const r = await fetch(URL_OFICIAL, { signal: AbortSignal.timeout(10 * 60e3) });
-    const xml = r.ok ? await r.text() : '';
-    const oficiales = leerOficial(xml);
-    if (oficiales.length >= 5000) {
-      if (copia) { await mkdir(process.env.OSM_CACHE, { recursive: true }); await writeFile(copia, gzipSync(xml)); }
-      return { oficiales, xml };
-    }
-    console.log(`La DGT no da el registro (HTTP ${r.status}, ${oficiales.length} sitios)`);
-  } catch (e) { console.log(`La DGT no responde: ${e.message}`); }
+  for (const url of URLS_OFICIAL) {
+    try {
+      const r = await fetch(url, { signal: AbortSignal.timeout(10 * 60e3) });
+      const xml = r.ok ? await r.text() : '';
+      const oficiales = leerOficial(xml);
+      if (oficiales.length >= 5000) {
+        if (copia) { await mkdir(process.env.OSM_CACHE, { recursive: true }); await writeFile(copia, gzipSync(xml)); }
+        return { oficiales, xml };
+      }
+      console.log(`La DGT no da el registro en ${new URL(url).host} (HTTP ${r.status}, ${oficiales.length} sitios)`);
+    } catch (e) { console.log(`La DGT no responde en ${new URL(url).host}: ${e.message}`); }
+  }
   if (copia) {
     try {
       const xml = gunzipSync(await readFile(copia)).toString('utf8');
