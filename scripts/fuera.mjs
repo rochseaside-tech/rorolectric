@@ -6,8 +6,9 @@
 // Cada sitio de Francia y Portugal lleva un id («fr:…», «pt:…») para ponerle cada hora si está libre o roto
 // (scripts/ahora.mjs); el mapa de qué punto es de qué sitio se deja en MAPAS_DIR para eso.
 // Se parte en teselas de 2° × 2° (datos/fuera/LAT_LON.json): el móvil solo baja las de la zona que mira.
-// Si una fuente falla, se reutiliza lo publicado ayer de esa fuente. Uso: node scripts/fuera.mjs [csv-local]
+// Si una fuente falla: 1) la última copia buena guardada (OSM_CACHE); 2) lo publicado de esa fuente. Uso: node scripts/fuera.mjs [csv-local]
 import { readFile, writeFile, mkdir, rm } from 'node:fs/promises';
+import { gzipSync, gunzipSync } from 'node:zlib';
 import { URL_PT, URL_PT_ESTADO, leerPortugal, leerEstadoPt } from './portugal.mjs';
 import { TARJETA, GRATIS, SIN_REGISTRO, CLIENTES, RESERVABLE, leerOsm, descargarOsm, clave, vecinos, sumarEnchufes, aFila, precioTexto } from './comun.mjs';
 
@@ -118,18 +119,41 @@ function leerFrancia(txt) {
   return sitios;
 }
 
-// Lo publicado ayer de una fuente (para cuando hoy no responde).
+// Lo publicado ayer de una fuente (para cuando hoy no responde). Cada tesela se intenta 3 veces.
+async function bajarJson(url) {
+  for (let i = 1; ; i++) {
+    try { const r = await fetch(url); if (!r.ok) throw new Error(`HTTP ${r.status}`); return await r.json(); }
+    catch (e) { if (i >= 3) throw new Error(`${url}: ${e.message}`); await new Promise((ok) => setTimeout(ok, 3000 * i)); }
+  }
+}
 async function publicadoAyer(fuente) {
   try {
-    const indice = await (await fetch(PUBLICADO + 'indice.json')).json();
+    const indice = await bajarJson(PUBLICADO + 'indice.json');
     const filas = [];
-    for (const t of Object.keys(indice.teselas)) {
-      const d = await (await fetch(`${PUBLICADO}${t}.json`)).json();
-      filas.push(...d.d.filter((f) => f[10] === fuente));
-    }
-    console.warn(`Se reutilizan ${filas.length} de ayer (fuente ${fuente})`);
+    for (const t of Object.keys(indice.teselas)) filas.push(...(await bajarJson(`${PUBLICADO}${t}.json`)).d.filter((f) => f[10] === fuente));
+    console.warn(`Se reutilizan ${filas.length} de lo publicado (fuente ${fuente})`);
     return filas;
-  } catch { return []; }
+  } catch (e) { console.warn(`::warning::No se pudo reutilizar lo publicado (fuente ${fuente}): ${e.message}`); return []; }
+}
+
+// Copia propia de la última lista buena de cada país (en OSM_CACHE, que el workflow guarda entre días).
+// Es el primer plan B: no depende de lo publicado, que puede haber salido ya vacío otro día.
+const copiaDe = (pais) => process.env.OSM_CACHE ? `${process.env.OSM_CACHE}/fuera-${pais}.json.gz` : null;
+async function guardarCopia(pais, sitios) {
+  const f = copiaDe(pais); if (!f) return;
+  try {
+    const ids = sitios.map((s) => ({ ext: s.ext, extOtros: s.extOtros, lat: s.lat, lon: s.lon, idsPuntos: s.idsPuntos }));
+    await mkdir(process.env.OSM_CACHE, { recursive: true });
+    await writeFile(f, gzipSync(JSON.stringify({ fecha: new Date().toISOString().slice(0, 10), filas: sitios.map(aFila), ids })));
+  } catch (e) { console.warn(`No se pudo guardar la copia de ${pais}:`, e.message); }
+}
+async function deRespaldo(pais, fuente) {
+  try {
+    const c = JSON.parse(gunzipSync(await readFile(copiaDe(pais))));
+    console.warn(`::warning::${pais}: se usa la última copia buena, del ${c.fecha} (${c.filas.length} sitios)`);
+    conIds.push(...c.ids);
+    return c.filas;
+  } catch { return publicadoAyer(fuente); }
 }
 
 // Plan B del workflow: si hoy no sale nada, se vuelve a publicar tal cual lo de ayer.
@@ -171,18 +195,27 @@ try {
     console.log(`Francia: ${puestos} precios más sacados de OpenStreetMap`);
   } catch (e) { console.warn('Precios de Francia en OpenStreetMap:', e.message); }
   conIds.push(...fr); filas.push(...fr.map(aFila)); cuantos.francia = fr.length;
+  await guardarCopia('francia', fr);
 } catch (e) {
   console.warn('Francia:', e.message);
-  const ayer = await publicadoAyer('f'); filas.push(...ayer); cuantos.francia = ayer.length;
+  const ayer = await deRespaldo('francia', 'f'); filas.push(...ayer); cuantos.francia = ayer.length;
 }
 try {
-  const [infra, estado] = await Promise.all([URL_PT, URL_PT_ESTADO].map(async (u) => { const r = await fetch(u); if (!r.ok) throw new Error(`MOBI.E ${r.status}`); return r.text(); }));
+  const [infra, estado] = await Promise.all([URL_PT, URL_PT_ESTADO].map(async (u) => {
+    for (let i = 1; ; i++) { // MOBI.E da 500 a ratos: 3 intentos separados un minuto
+      const r = await fetch(u).catch((e) => ({ ok: false, status: e.message }));
+      if (r.ok) return r.text();
+      if (i >= 3) throw new Error(`MOBI.E ${r.status}`);
+      await new Promise((ok) => setTimeout(ok, 60000));
+    }
+  }));
   const pt = leerPortugal(infra, leerEstadoPt(estado));
   if (pt.length < 3000) throw new Error(`Portugal trae muy pocos (${pt.length})`);
   conIds.push(...pt); filas.push(...pt.map(aFila)); cuantos.portugal = pt.length;
+  await guardarCopia('portugal', pt);
 } catch (e) {
   console.warn('Portugal:', e.message);
-  const ayer = await publicadoAyer('p'); filas.push(...ayer); cuantos.portugal = ayer.length;
+  const ayer = await deRespaldo('portugal', 'p'); filas.push(...ayer); cuantos.portugal = ayer.length;
 }
 try {
   const ad = leerOsm(await descargarOsm('AD'));
